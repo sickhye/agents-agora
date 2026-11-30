@@ -38,11 +38,18 @@ func readHashes(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// writeFile0600 writes data to path.new in the same dir with mode 0600 and renames it.
+// writeFile0600 writes data to a unique temp file (path.<random>.new) in the same dir with
+// mode 0600 and renames it over path. The temp name is unique so two writers (for example
+// two a2 watch processes) never share one temp file; the temp is removed on error.
 func writeFile0600(path string, data []byte) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.new")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
@@ -54,7 +61,11 @@ func writeFile0600(path string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	return renameOver(tmp, path)
+	if err := renameOver(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func writeHashes(hashes map[string]string) error {
@@ -221,6 +232,7 @@ type tokenStore struct {
 	mu      sync.Mutex
 	mtime   time.Time
 	size    int64
+	sum     [sha256.Size]byte // sha256 of the token file content at the last load
 	hashes  map[string][]byte // member -> sha256 of the token
 	viewer  []byte            // sha256 of the viewer token; never in hashes
 	renames int               // renames seen at the last load (names.go)
@@ -238,18 +250,30 @@ func (ts *tokenStore) reload() error {
 	st, err := os.Stat(ts.path)
 	if errors.Is(err, os.ErrNotExist) {
 		ts.hashes, ts.viewer = map[string][]byte{}, nil
-		ts.mtime, ts.size = time.Time{}, 0
+		ts.mtime, ts.size, ts.sum = time.Time{}, 0, [sha256.Size]byte{}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if ts.hashes != nil && st.ModTime().Equal(ts.mtime) && st.Size() == ts.size && len(currentNames().Renames) == ts.renames {
+	// token new/rotate/revoke may run as a separate process within one mtime tick and keep the
+	// size, so equal stat is not proof of equal content: hash the file as well.
+	raw, err := os.ReadFile(ts.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			ts.hashes, ts.viewer = map[string][]byte{}, nil
+			ts.mtime, ts.size, ts.sum = time.Time{}, 0, [sha256.Size]byte{}
+			return nil
+		}
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	if ts.hashes != nil && st.ModTime().Equal(ts.mtime) && st.Size() == ts.size && sum == ts.sum && len(currentNames().Renames) == ts.renames {
 		return nil
 	}
-	m, err := readHashes(ts.path)
-	if err != nil {
-		return err
+	m := map[string]string{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("%s: %w", ts.path, err)
 	}
 	hs := map[string][]byte{}
 	var viewer []byte
@@ -272,7 +296,7 @@ func (ts *tokenStore) reload() error {
 			}
 		}
 	}
-	ts.hashes, ts.viewer, ts.mtime, ts.size, ts.renames = hs, viewer, st.ModTime(), st.Size(), len(nt.Renames)
+	ts.hashes, ts.viewer, ts.mtime, ts.size, ts.sum, ts.renames = hs, viewer, st.ModTime(), st.Size(), sum, len(nt.Renames)
 	return nil
 }
 

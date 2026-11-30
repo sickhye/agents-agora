@@ -152,6 +152,16 @@ func writeCursor(p string, n int64) error {
 	return writeFile0600(p, []byte(strconv.FormatInt(n, 10)+"\n"))
 }
 
+// writeCursorMax saves n only if it is above the cursor now on disk, so a slower watcher
+// never moves the cursor backwards. Compare-then-rename without a lock: two writers can
+// still cross inside that short gap, which loses at most one step (the next message fixes it).
+func writeCursorMax(p string, n int64) error {
+	if n <= readCursor(p) {
+		return nil
+	}
+	return writeCursor(p, n)
+}
+
 // formatLine is one message on one line; newlines in the text become "\n".
 func formatLine(m Message) string {
 	t := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(m.Text)
@@ -199,9 +209,32 @@ func yourChannels() string {
 	return fmt.Sprintf("you are %s; your channels: %s (only these are accepted)", r.You, strings.Join(channelLabels(r.Channels), ", "))
 }
 
+// toFlag is the --to flag. flag.String keeps only the last of a repeated flag, so
+// `--to a --to b` used to send to b alone; this type counts the uses so a repeat is an error.
+type toFlag struct {
+	last string
+	vals []string
+}
+
+func (t *toFlag) String() string { return t.last }
+func (t *toFlag) Set(v string) error {
+	t.vals = append(t.vals, v)
+	t.last = v
+	return nil
+}
+
+// check fails when --to was given more than once: a message has one recipient.
+func (t *toFlag) check() error {
+	if len(t.vals) > 1 {
+		return usageError(fmt.Sprintf("--to given %d times (%s); a2 send takes one recipient. Use --to all or send one message per member", len(t.vals), strings.Join(t.vals, ", ")))
+	}
+	return nil
+}
+
 func cmdSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
-	to := fs.String("to", "", "recipient member or all")
+	var toF toFlag
+	fs.Var(&toF, "to", "recipient member or all (once)")
 	channel := fs.String("channel", "", "team (🔒 private, work only) or general (# public, no work talk); default: your first channel")
 	replyTo := fs.Int64("reply-to", 0, "reply in the thread of this message id (same channel)")
 	logOnly := fs.Bool("log-only", false, "a record (hand-off add/done and the like): a2 watch shows it as one short [log] line")
@@ -221,6 +254,10 @@ func cmdSend(args []string) error {
 		}
 		return usageError(err.Error())
 	}
+	if err := toF.check(); err != nil { // before any network use
+		return err
+	}
+	to := &toF.last
 	if *to == "" || fs.NArg() != 1 {
 		return usageError(`send needs --to <member|all> and one text argument ("-" reads stdin)`)
 	}
@@ -507,12 +544,17 @@ func uploadMIME(p string) (string, error) {
 func cmdPut(args []string) error {
 	fs := flag.NewFlagSet("put", flag.ContinueOnError)
 	channel := fs.String("channel", "", "team or general (required)")
-	to := fs.String("to", "all", "member or all, for the announcement message")
+	toF := toFlag{last: "all"}
+	fs.Var(&toF, "to", "member or all, for the announcement message (once)")
 	name := fs.String("name", "", "display name (default: the file's base name)")
 	mimeT := fs.String("mime", "", "MIME type (default: from the extension)")
 	if err := fs.Parse(args); err != nil {
 		return usageError(err.Error())
 	}
+	if err := toF.check(); err != nil {
+		return err
+	}
+	to := &toF.last
 	if *channel == "" || fs.NArg() != 1 {
 		return usageError("put needs --channel <team|general> and one file")
 	}

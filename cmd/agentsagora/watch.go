@@ -221,7 +221,7 @@ func (wt *watcher) show(m Message) error {
 		fmt.Fprintln(wt.out, watchLine(m))
 	}
 	wt.last = m.ID
-	if err := writeCursor(wt.cp, m.ID); err != nil {
+	if err := writeCursorMax(wt.cp, m.ID); err != nil {
 		return err
 	}
 	if !wt.holdInbox && m.ID > readCursor(wt.inboxCp) {
