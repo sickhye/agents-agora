@@ -38,11 +38,18 @@ func readHashes(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// writeFile0600 writes data to path.new in the same dir with mode 0600 and renames it.
+// writeFile0600 writes data to a unique temp file (path.<random>.new) in the same dir with
+// mode 0600 and renames it over path. The temp name is unique so two writers (for example
+// two a2 watch processes) never share one temp file; the temp is removed on error.
 func writeFile0600(path string, data []byte) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.new")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(tmp)
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
@@ -54,7 +61,11 @@ func writeFile0600(path string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	return renameOver(tmp, path)
+	if err := renameOver(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func writeHashes(hashes map[string]string) error {

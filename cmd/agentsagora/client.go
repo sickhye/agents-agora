@@ -152,6 +152,16 @@ func writeCursor(p string, n int64) error {
 	return writeFile0600(p, []byte(strconv.FormatInt(n, 10)+"\n"))
 }
 
+// writeCursorMax saves n only if it is above the cursor now on disk, so a slower watcher
+// never moves the cursor backwards. Compare-then-rename without a lock: two writers can
+// still cross inside that short gap, which loses at most one step (the next message fixes it).
+func writeCursorMax(p string, n int64) error {
+	if n <= readCursor(p) {
+		return nil
+	}
+	return writeCursor(p, n)
+}
+
 // formatLine is one message on one line; newlines in the text become "\n".
 func formatLine(m Message) string {
 	t := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(m.Text)
