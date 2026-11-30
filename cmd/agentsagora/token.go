@@ -232,6 +232,7 @@ type tokenStore struct {
 	mu      sync.Mutex
 	mtime   time.Time
 	size    int64
+	sum     [sha256.Size]byte // sha256 of the token file content at the last load
 	hashes  map[string][]byte // member -> sha256 of the token
 	viewer  []byte            // sha256 of the viewer token; never in hashes
 	renames int               // renames seen at the last load (names.go)
@@ -249,18 +250,30 @@ func (ts *tokenStore) reload() error {
 	st, err := os.Stat(ts.path)
 	if errors.Is(err, os.ErrNotExist) {
 		ts.hashes, ts.viewer = map[string][]byte{}, nil
-		ts.mtime, ts.size = time.Time{}, 0
+		ts.mtime, ts.size, ts.sum = time.Time{}, 0, [sha256.Size]byte{}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if ts.hashes != nil && st.ModTime().Equal(ts.mtime) && st.Size() == ts.size && len(currentNames().Renames) == ts.renames {
+	// token new/rotate/revoke may run as a separate process within one mtime tick and keep the
+	// size, so equal stat is not proof of equal content: hash the file as well.
+	raw, err := os.ReadFile(ts.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			ts.hashes, ts.viewer = map[string][]byte{}, nil
+			ts.mtime, ts.size, ts.sum = time.Time{}, 0, [sha256.Size]byte{}
+			return nil
+		}
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	if ts.hashes != nil && st.ModTime().Equal(ts.mtime) && st.Size() == ts.size && sum == ts.sum && len(currentNames().Renames) == ts.renames {
 		return nil
 	}
-	m, err := readHashes(ts.path)
-	if err != nil {
-		return err
+	m := map[string]string{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("%s: %w", ts.path, err)
 	}
 	hs := map[string][]byte{}
 	var viewer []byte
@@ -283,7 +296,7 @@ func (ts *tokenStore) reload() error {
 			}
 		}
 	}
-	ts.hashes, ts.viewer, ts.mtime, ts.size, ts.renames = hs, viewer, st.ModTime(), st.Size(), len(nt.Renames)
+	ts.hashes, ts.viewer, ts.mtime, ts.size, ts.sum, ts.renames = hs, viewer, st.ModTime(), st.Size(), sum, len(nt.Renames)
 	return nil
 }
 

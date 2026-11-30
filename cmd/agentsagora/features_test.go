@@ -459,6 +459,41 @@ func TestTokenRevokeRotate(t *testing.T) {
 	}
 }
 
+// A token change by another process (token new/rotate/revoke) can keep the same size and,
+// within one mtime tick, the same mtime; the store must still notice the new content.
+func TestTokenReloadSameStat(t *testing.T) {
+	f := setup(t)
+	old := f.tokens["dave"]
+	if code, _ := f.req(t, "GET", "/members", old, nil); code != 200 { // loads the store
+		t.Fatalf("old token before rewrite %d", code)
+	}
+	st, err := os.Stat(tokensPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashes, err := readHashes(tokensPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nt := "sc_" + strings.Repeat("ab", 32)
+	hashes["dave"] = hashToken(nt) // same length as the old hash
+	if err := writeHashes(hashes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tokensPath(), st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if st2, _ := os.Stat(tokensPath()); st2.Size() != st.Size() || !st2.ModTime().Equal(st.ModTime()) {
+		t.Fatalf("stat differs: size %d/%d mtime %v/%v", st.Size(), st2.Size(), st.ModTime(), st2.ModTime())
+	}
+	if code, _ := f.req(t, "GET", "/members", old, nil); code != 401 {
+		t.Errorf("old token after same-stat rewrite %d", code)
+	}
+	if code, _ := f.req(t, "GET", "/members", nt, nil); code != 200 {
+		t.Errorf("new token after same-stat rewrite %d", code)
+	}
+}
+
 func TestAuditLog(t *testing.T) {
 	f := setup(t)
 	send(t, f, "alice", "team", "all", "secret plan words")
